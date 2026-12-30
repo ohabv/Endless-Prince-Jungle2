@@ -31,77 +31,23 @@ jobs:
           distribution: temurin
           java-version: "17"
 
-      - name: Configure preinstalled Android SDK
-        shell: bash
-        run: |
-          set -euo pipefail
-          SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
-          SDKMANAGER="$(find "$SDK_ROOT/cmdline-tools" -type f -name sdkmanager -print -quit 2>/dev/null || true)"
-          if [[ -z "$SDKMANAGER" || ! -x "$SDKMANAGER" ]]; then
-            echo "::error::Android SDK command-line tools (sdkmanager) were not found under $SDK_ROOT."
-            echo "::error::Expected a GitHub-hosted Ubuntu runner with Android SDK command-line tools installed."
-            exit 1
-          fi
-          echo "ANDROID_HOME=$SDK_ROOT" >> "$GITHUB_ENV"
-          echo "ANDROID_SDK_ROOT=$SDK_ROOT" >> "$GITHUB_ENV"
-          echo "ANDROID_SDK_MANAGER=$SDKMANAGER" >> "$GITHUB_ENV"
-          echo "$SDK_ROOT/platform-tools" >> "$GITHUB_PATH"
-          echo "Using Android SDK: $SDK_ROOT"
-          "$SDKMANAGER" --version
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
 
-      - name: Accept Android SDK licenses
+      - name: Install and verify Android SDK packages
         shell: bash
         run: |
           set -euo pipefail
-          SDKMANAGER="${ANDROID_SDK_MANAGER:-}"
-          if [[ -z "$SDKMANAGER" || ! -x "$SDKMANAGER" ]]; then
-            echo "::error::sdkmanager was not found or is not executable."
-            exit 1
-          fi
-          # Accept licenses before installing packages. sdkmanager may print each
-          # interactive prompt even when stdin is supplied by `yes`.
+          sdkmanager --install "platform-tools" "platforms;android-34" "build-tools;34.0.0" "cmdline-tools;latest" "cmake;3.10.2.4988404" "ndk;23.2.8568313"
           set +o pipefail
-          yes | "$SDKMANAGER" --licenses
-          LICENSE_STATUS=${PIPESTATUS[1]}
+          yes | sdkmanager --licenses
           set -o pipefail
-          if [[ "$LICENSE_STATUS" -ne 0 ]]; then
-            echo "::error::Android SDK license acceptance failed (sdkmanager exit ${LICENSE_STATUS})."
-            exit "$LICENSE_STATUS"
-          fi
-
-      - name: Install and verify required Android SDK packages
-        shell: bash
-        run: |
-          set -euo pipefail
-          SDKMANAGER="${ANDROID_SDK_MANAGER:-}"
-          if [[ -z "$SDKMANAGER" || ! -x "$SDKMANAGER" ]]; then
-            echo "::error::sdkmanager is unavailable; Android SDK configuration failed."
-            exit 1
-          fi
-          # Godot 4.3 requires the Android platform/build-tools plus the
-          # matching NDK and CMake packages. Installing only platform-tools
-          # leaves the Android export preset in a configuration-error state.
-          "$SDKMANAGER" --sdk_root="$ANDROID_HOME" --install \
-            "platform-tools" \
-            "platforms;android-34" \
-            "build-tools;34.0.0" \
-            "cmdline-tools;latest" \
-            "cmake;3.10.2.4988404" \
-            "ndk;23.2.8568313"
           test -d "${ANDROID_HOME}/platforms/android-34" || {
             echo "::error::Android SDK platform android-34 was not installed."
             exit 1
           }
           test -d "${ANDROID_HOME}/build-tools/34.0.0" || {
             echo "::error::Android Build Tools 34.0.0 were not installed."
-            exit 1
-          }
-          test -d "${ANDROID_HOME}/cmake/3.10.2.4988404" || {
-            echo "::error::Required CMake 3.10.2.4988404 was not installed."
-            exit 1
-          }
-          test -d "${ANDROID_HOME}/ndk/23.2.8568313" || {
-            echo "::error::Required Android NDK 23.2.8568313 was not installed."
             exit 1
           }
           echo "ANDROID_SDK_ROOT=${ANDROID_HOME}" >> "$GITHUB_ENV"
@@ -207,8 +153,8 @@ jobs:
           mkdir -p "$HOME/.config/godot"
           mkdir -p "$HOME/.android"
           if [[ ! -s "$HOME/.android/debug.keystore" ]]; then
-            keytool -genkeypair -noprompt -keystore "$HOME/.android/debug.keystore" \
-              -storepass android -alias androiddebugkey -keypass android \
+            keytool -genkeypair -noprompt -keystore "$HOME/.android/debug.keystore" \\
+              -storepass android -alias androiddebugkey -keypass android \\
               -dname "CN=Android Debug,O=Android,C=US" -keyalg RSA -keysize 2048 -validity 10000
           fi
           cat > "$HOME/.config/godot/editor_settings-4.tres" <<EOF
@@ -252,10 +198,7 @@ jobs:
             echo "::error::Godot 4.3 Android debug export template is not installed."
             exit 1
           }
-          export GODOT_ANDROID_KEYSTORE_DEBUG_PATH="$HOME/.android/debug.keystore"
-          export GODOT_ANDROID_KEYSTORE_DEBUG_USER="androiddebugkey"
-          export GODOT_ANDROID_KEYSTORE_DEBUG_PASSWORD="android"
-          godot --headless --verbose --path "$PROJECT_ROOT" --export-debug "Android" "$PROJECT_ROOT/build/EndlessPrinceJungle.apk" 2>&1 | tee "$RUNNER_TEMP/godot-export.log"
+          godot --headless --path "$PROJECT_ROOT" --export-debug "Android" "$PROJECT_ROOT/build/EndlessPrinceJungle.apk" 2>&1 | tee "$RUNNER_TEMP/godot-export.log"
           APK="$PROJECT_ROOT/build/EndlessPrinceJungle.apk"
           test -s "$APK" || {
             echo "::error::Godot export command completed without producing the APK."
@@ -272,15 +215,3 @@ jobs:
           path: ${{ steps.project.outputs.project_root }}/build/EndlessPrinceJungle.apk
           if-no-files-found: error
           retention-days: 14
-
-      - name: Upload Godot build diagnostics
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: Godot-Android-Build-Logs
-          path: |
-            ${{ runner.temp }}/godot-import.log
-            ${{ runner.temp }}/godot-check.log
-            ${{ runner.temp }}/godot-export.log
-          if-no-files-found: ignore
-          retention-days: 7
