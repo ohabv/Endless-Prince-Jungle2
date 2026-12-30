@@ -1,0 +1,217 @@
+name: Build Endless Prince Jungle Android APK
+
+on:
+  workflow_dispatch:
+    inputs:
+      project_zip:
+        description: "Optional ZIP filename at repository root (leave blank to auto-detect)"
+        required: false
+        type: string
+  push:
+    branches: [main, master]
+    paths:
+      - "*.zip"
+      - ".github/workflows/build-android.yml"
+
+permissions:
+  contents: read
+
+jobs:
+  build-android:
+    name: Validate and export ARM64 Android APK
+    runs-on: ubuntu-22.04
+    timeout-minutes: 45
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Install and verify Android SDK packages
+        shell: bash
+        run: |
+          set -euo pipefail
+          sdkmanager --install "platform-tools" "platforms;android-34" "build-tools;34.0.0"
+          set +o pipefail
+          yes | sdkmanager --licenses
+          set -o pipefail
+          test -d "${ANDROID_HOME}/platforms/android-34" || {
+            echo "::error::Android SDK platform android-34 was not installed."
+            exit 1
+          }
+          test -d "${ANDROID_HOME}/build-tools/34.0.0" || {
+            echo "::error::Android Build Tools 34.0.0 were not installed."
+            exit 1
+          }
+          echo "ANDROID_SDK_ROOT=${ANDROID_HOME}" >> "$GITHUB_ENV"
+          echo "JAVA_HOME=${JAVA_HOME}" >> "$GITHUB_ENV"
+
+      - name: Install Godot 4.3 and Android export templates
+        shell: bash
+        run: |
+          set -euo pipefail
+          GODOT_VERSION="4.3-stable"
+          mkdir -p "$RUNNER_TEMP/godot" "$HOME/.local/share/godot/export_templates/4.3.stable"
+          curl --fail --location --retry 3 \
+            "https://github.com/godotengine/godot/releases/download/${GODOT_VERSION}/Godot_v4.3-stable_linux.x86_64.zip" \
+            --output "$RUNNER_TEMP/godot/godot.zip"
+          unzip -q "$RUNNER_TEMP/godot/godot.zip" -d "$RUNNER_TEMP/godot"
+          GODOT_BIN="$(find "$RUNNER_TEMP/godot" -maxdepth 2 -type f -name 'Godot_v4.3-stable_linux.x86_64' -print -quit)"
+          test -n "$GODOT_BIN" || { echo "::error::Godot 4.3 Linux executable was not found in the official archive."; exit 1; }
+          chmod +x "$GODOT_BIN"
+          sudo install -m 0755 "$GODOT_BIN" /usr/local/bin/godot
+          godot --headless --version
+          godot --headless --version | grep -q '^4\.3' || {
+            echo "::error::Installed Godot is not version 4.3."
+            exit 1
+          }
+
+          curl --fail --location --retry 3 \
+            "https://github.com/godotengine/godot/releases/download/${GODOT_VERSION}/Godot_v4.3-stable_export_templates.tpz" \
+            --output "$RUNNER_TEMP/godot/export_templates.tpz"
+          mkdir -p "$RUNNER_TEMP/godot/templates"
+          unzip -q "$RUNNER_TEMP/godot/export_templates.tpz" -d "$RUNNER_TEMP/godot/templates"
+          TEMPLATE_SOURCE="$(find "$RUNNER_TEMP/godot/templates" -type f -name 'android_debug.apk' -printf '%h\n' -quit)"
+          test -n "$TEMPLATE_SOURCE" || {
+            echo "::error::Official Godot 4.3 Android export template android_debug.apk is missing from the template archive."
+            exit 1
+          }
+          test -s "$TEMPLATE_SOURCE/android_release.apk" || {
+            echo "::error::Official Godot 4.3 Android export template android_release.apk is missing."
+            exit 1
+          }
+          cp -a "$TEMPLATE_SOURCE/." "$HOME/.local/share/godot/export_templates/4.3.stable/"
+          test -s "$HOME/.local/share/godot/export_templates/4.3.stable/android_debug.apk"
+          test -s "$HOME/.local/share/godot/export_templates/4.3.stable/android_release.apk"
+          echo "Verified Godot templates at $HOME/.local/share/godot/export_templates/4.3.stable"
+
+      - name: Find and safely extract project ZIP
+        id: project
+        shell: bash
+        env:
+          REQUESTED_ZIP: ${{ inputs.project_zip }}
+        run: |
+          set -euo pipefail
+          if [[ -n "${REQUESTED_ZIP}" ]]; then
+            ZIP_PATH="$GITHUB_WORKSPACE/${REQUESTED_ZIP}"
+            [[ "$REQUESTED_ZIP" != */* ]] || { echo "::error::project_zip must be a filename in the repository root."; exit 1; }
+            test -f "$ZIP_PATH" || { echo "::error::Requested ZIP not found at repository root: ${REQUESTED_ZIP}"; exit 1; }
+          else
+            mapfile -t ZIP_FILES < <(find "$GITHUB_WORKSPACE" -maxdepth 1 -type f -iname '*.zip' -print | sort)
+            if [[ "${#ZIP_FILES[@]}" -ne 1 ]]; then
+              echo "::error::Expected exactly one ZIP file in the repository root; found ${#ZIP_FILES[@]}. Remove old ZIPs or set project_zip in Run workflow."
+              printf 'Found: %s\n' "${ZIP_FILES[@]}"
+              exit 1
+            fi
+            ZIP_PATH="${ZIP_FILES[0]}"
+          fi
+          echo "Using source archive: $(basename "$ZIP_PATH")"
+          EXTRACT_DIR="$RUNNER_TEMP/endless-prince-source"
+          mkdir -p "$EXTRACT_DIR"
+          python3 - "$ZIP_PATH" "$EXTRACT_DIR" <<'PY'
+          import pathlib, sys, zipfile
+          archive = pathlib.Path(sys.argv[1])
+          destination = pathlib.Path(sys.argv[2]).resolve()
+          with zipfile.ZipFile(archive) as zf:
+              for item in zf.infolist():
+                  target = (destination / item.filename).resolve()
+                  if target != destination and destination not in target.parents:
+                      raise SystemExit(f"Unsafe ZIP entry (path traversal): {item.filename}")
+              zf.extractall(destination)
+          PY
+          mapfile -t PROJECT_FILES < <(find "$EXTRACT_DIR" -type f -name project.godot -not -path '*/.git/*' -print)
+          if [[ "${#PROJECT_FILES[@]}" -ne 1 ]]; then
+            echo "::error::Expected exactly one project.godot inside the ZIP; found ${#PROJECT_FILES[@]}."
+            printf 'Found: %s\n' "${PROJECT_FILES[@]}"
+            exit 1
+          fi
+          PROJECT_ROOT="$(dirname "${PROJECT_FILES[0]}")"
+          for required in project.godot export_presets.cfg scenes/main.tscn scripts/game.gd; do
+            test -f "$PROJECT_ROOT/$required" || {
+              echo "::error::Required project file is missing: $required (project root: $PROJECT_ROOT)"
+              exit 1
+            }
+          done
+          grep -q 'name="Android"' "$PROJECT_ROOT/export_presets.cfg" || {
+            echo "::error::The extracted export_presets.cfg does not contain an Android export preset."
+            exit 1
+          }
+          echo "project_root=$PROJECT_ROOT" >> "$GITHUB_OUTPUT"
+          echo "Detected Godot project root: $PROJECT_ROOT"
+
+      - name: Configure Godot Android SDK path
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$HOME/.config/godot"
+          mkdir -p "$HOME/.android"
+          if [[ ! -s "$HOME/.android/debug.keystore" ]]; then
+            keytool -genkeypair -noprompt -keystore "$HOME/.android/debug.keystore" \\
+              -storepass android -alias androiddebugkey -keypass android \\
+              -dname "CN=Android Debug,O=Android,C=US" -keyalg RSA -keysize 2048 -validity 10000
+          fi
+          cat > "$HOME/.config/godot/editor_settings-4.tres" <<EOF
+          [gd_resource type="EditorSettings" format=3]
+
+          [resource]
+          export/android/android_sdk_path = "${ANDROID_HOME}"
+          export/android/java_sdk_path = "${JAVA_HOME}"
+          export/android/debug_keystore = "$HOME/.android/debug.keystore"
+          export/android/debug_keystore_user = "androiddebugkey"
+          export/android/debug_keystore_pass = "android"
+          EOF
+
+      - name: Import project and validate GDScript
+        shell: bash
+        env:
+          PROJECT_ROOT: ${{ steps.project.outputs.project_root }}
+        run: |
+          set -euo pipefail
+          cd "$PROJECT_ROOT"
+          godot --headless --editor --path "$PROJECT_ROOT" --quit --verbose 2>&1 | tee "$RUNNER_TEMP/godot-import.log"
+          if grep -E 'SCRIPT ERROR:|Parse Error:|Failed to load script|Failed loading resource' "$RUNNER_TEMP/godot-import.log"; then
+            echo "::error::Godot project import reported script or resource errors."
+            exit 1
+          fi
+          godot --headless --path "$PROJECT_ROOT" --check-only --script res://scripts/game.gd 2>&1 | tee "$RUNNER_TEMP/godot-check.log"
+          if grep -E 'SCRIPT ERROR:|Parse Error:|Failed to load script' "$RUNNER_TEMP/godot-check.log"; then
+            echo "::error::GDScript validation failed."
+            exit 1
+          fi
+
+      - name: Export Android ARM64 debug APK
+        shell: bash
+        env:
+          PROJECT_ROOT: ${{ steps.project.outputs.project_root }}
+        run: |
+          set -euo pipefail
+          cd "$PROJECT_ROOT"
+          mkdir -p build
+          test -s "$HOME/.local/share/godot/export_templates/4.3.stable/android_debug.apk" || {
+            echo "::error::Godot 4.3 Android debug export template is not installed."
+            exit 1
+          }
+          godot --headless --path "$PROJECT_ROOT" --export-debug "Android" "$PROJECT_ROOT/build/EndlessPrinceJungle.apk" 2>&1 | tee "$RUNNER_TEMP/godot-export.log"
+          APK="$PROJECT_ROOT/build/EndlessPrinceJungle.apk"
+          test -s "$APK" || {
+            echo "::error::Godot export command completed without producing the APK."
+            exit 1
+          }
+          file "$APK"
+          unzip -t "$APK" >/dev/null
+          echo "APK created and ZIP integrity verified: $APK"
+
+      - name: Upload APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: EndlessPrinceJungle-Android-ARM64-Debug
+          path: ${{ steps.project.outputs.project_root }}/build/EndlessPrinceJungle.apk
+          if-no-files-found: error
+          retention-days: 14
