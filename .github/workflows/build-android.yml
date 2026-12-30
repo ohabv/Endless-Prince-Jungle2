@@ -34,14 +34,30 @@ jobs:
       - name: Set up Android SDK
         uses: android-actions/setup-android@v3
 
-      - name: Install and verify Android SDK packages
+      - name: Accept Android SDK licenses
+        shell: bash
+        run: |
+          set -euo pipefail
+          command -v sdkmanager >/dev/null 2>&1 || {
+            echo "::error::sdkmanager was not found. Android SDK setup did not complete."
+            exit 1
+          }
+          # Accept licenses before installing packages. sdkmanager may print each
+          # interactive prompt even when stdin is supplied by `yes`.
+          set +o pipefail
+          yes | sdkmanager --licenses
+          LICENSE_STATUS=${PIPESTATUS[1]}
+          set -o pipefail
+          if [[ "$LICENSE_STATUS" -ne 0 ]]; then
+            echo "::error::Android SDK license acceptance failed (sdkmanager exit ${LICENSE_STATUS})."
+            exit "$LICENSE_STATUS"
+          fi
+
+      - name: Install and verify required Android SDK packages
         shell: bash
         run: |
           set -euo pipefail
           sdkmanager --install "platform-tools" "platforms;android-34" "build-tools;34.0.0"
-          set +o pipefail
-          yes | sdkmanager --licenses
-          set -o pipefail
           test -d "${ANDROID_HOME}/platforms/android-34" || {
             echo "::error::Android SDK platform android-34 was not installed."
             exit 1
@@ -153,8 +169,8 @@ jobs:
           mkdir -p "$HOME/.config/godot"
           mkdir -p "$HOME/.android"
           if [[ ! -s "$HOME/.android/debug.keystore" ]]; then
-            keytool -genkeypair -noprompt -keystore "$HOME/.android/debug.keystore" \\
-              -storepass android -alias androiddebugkey -keypass android \\
+            keytool -genkeypair -noprompt -keystore "$HOME/.android/debug.keystore" \
+              -storepass android -alias androiddebugkey -keypass android \
               -dname "CN=Android Debug,O=Android,C=US" -keyalg RSA -keysize 2048 -validity 10000
           fi
           cat > "$HOME/.config/godot/editor_settings-4.tres" <<EOF
