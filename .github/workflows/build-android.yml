@@ -78,13 +78,30 @@ jobs:
             echo "::error::sdkmanager is unavailable; Android SDK configuration failed."
             exit 1
           fi
-          "$SDKMANAGER" --install "platform-tools" "platforms;android-34" "build-tools;34.0.0"
+          # Godot 4.3 requires the Android platform/build-tools plus the
+          # matching NDK and CMake packages. Installing only platform-tools
+          # leaves the Android export preset in a configuration-error state.
+          "$SDKMANAGER" --sdk_root="$ANDROID_HOME" --install \
+            "platform-tools" \
+            "platforms;android-34" \
+            "build-tools;34.0.0" \
+            "cmdline-tools;latest" \
+            "cmake;3.10.2.4988404" \
+            "ndk;23.2.8568313"
           test -d "${ANDROID_HOME}/platforms/android-34" || {
             echo "::error::Android SDK platform android-34 was not installed."
             exit 1
           }
           test -d "${ANDROID_HOME}/build-tools/34.0.0" || {
             echo "::error::Android Build Tools 34.0.0 were not installed."
+            exit 1
+          }
+          test -d "${ANDROID_HOME}/cmake/3.10.2.4988404" || {
+            echo "::error::Required CMake 3.10.2.4988404 was not installed."
+            exit 1
+          }
+          test -d "${ANDROID_HOME}/ndk/23.2.8568313" || {
+            echo "::error::Required Android NDK 23.2.8568313 was not installed."
             exit 1
           }
           echo "ANDROID_SDK_ROOT=${ANDROID_HOME}" >> "$GITHUB_ENV"
@@ -235,7 +252,10 @@ jobs:
             echo "::error::Godot 4.3 Android debug export template is not installed."
             exit 1
           }
-          godot --headless --path "$PROJECT_ROOT" --export-debug "Android" "$PROJECT_ROOT/build/EndlessPrinceJungle.apk" 2>&1 | tee "$RUNNER_TEMP/godot-export.log"
+          export GODOT_ANDROID_KEYSTORE_DEBUG_PATH="$HOME/.android/debug.keystore"
+          export GODOT_ANDROID_KEYSTORE_DEBUG_USER="androiddebugkey"
+          export GODOT_ANDROID_KEYSTORE_DEBUG_PASSWORD="android"
+          godot --headless --verbose --path "$PROJECT_ROOT" --export-debug "Android" "$PROJECT_ROOT/build/EndlessPrinceJungle.apk" 2>&1 | tee "$RUNNER_TEMP/godot-export.log"
           APK="$PROJECT_ROOT/build/EndlessPrinceJungle.apk"
           test -s "$APK" || {
             echo "::error::Godot export command completed without producing the APK."
@@ -252,3 +272,15 @@ jobs:
           path: ${{ steps.project.outputs.project_root }}/build/EndlessPrinceJungle.apk
           if-no-files-found: error
           retention-days: 14
+
+      - name: Upload Godot build diagnostics
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: Godot-Android-Build-Logs
+          path: |
+            ${{ runner.temp }}/godot-import.log
+            ${{ runner.temp }}/godot-check.log
+            ${{ runner.temp }}/godot-export.log
+          if-no-files-found: ignore
+          retention-days: 7
